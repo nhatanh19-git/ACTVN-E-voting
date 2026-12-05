@@ -1,0 +1,21 @@
+# Environment secrets (TUYET DOI KHONG COMMIT .env)
+.env
+.env.local
+.env.*.local
+
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+coverage/
+
+# Hardhat artifacts & cache
+contracts/artifacts/
+contracts/cache/
+contracts/typechain-types/
+
+# Database backups & local data
+backups/
+*.sql.enc
+*.dump
+*.log

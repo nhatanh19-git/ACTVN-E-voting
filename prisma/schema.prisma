@@ -1,0 +1,422 @@
+generator client {
+  provider        = "prisma-client-js"
+  output          = "../apps/api/node_modules/.prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schemas  = ["core", "registry", "ballotbox", "audit"]
+}
+
+// ==================== ENUMS ====================
+
+enum UserStatus {
+  ACTIVE
+  LOCKED
+  DISABLED
+
+  @@schema("core")
+}
+
+enum ElectionState {
+  DRAFT
+  LOCKED
+  OPEN
+  CLOSED
+  TALLYING
+  PENDING_PUBLISH
+  PUBLISHED
+  ARCHIVED
+  CANCELLED
+
+  @@schema("core")
+}
+
+enum ApprovalType {
+  LOCK_CONFIG
+  TALLY_START
+  PUBLISH
+  EXTEND
+  CANCEL
+  RECOUNT
+  ROLL_ADJUST
+  ROLE_ASSIGN
+
+  @@schema("core")
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+
+  @@schema("core")
+}
+
+enum ResultStatus {
+  PRELIMINARY
+  PUBLISHED
+  SUPERSEDED
+
+  @@schema("core")
+}
+
+enum SelectionKind {
+  CANDIDATE
+  UNDERVOTE
+  OVERVOTE
+  WRITEIN
+
+  @@schema("core")
+}
+
+// ==================== SCHEMA: core ====================
+
+model SystemSettings {
+  id                    Int @id @default(1)
+  sessionTimeoutMinutes Int @default(15) @map("session_timeout_minutes")
+  timeBucketMinutes     Int @default(15) @map("time_bucket_minutes")
+  maxConcurrentSessions Int @default(500) @map("max_concurrent_sessions")
+
+  @@map("system_settings")
+  @@schema("core")
+}
+
+model User {
+  id               String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username         String     @unique @db.VarChar(64)
+  email            String     @unique @db.VarChar(255)
+  passwordHash     String     @map("password_hash")
+  mfaSecretEnc     Bytes?     @map("mfa_secret_enc")
+  mfaEnabled       Boolean    @default(false) @map("mfa_enabled")
+  status           UserStatus @default(ACTIVE)
+  failedLoginCount Int        @default(0) @map("failed_login_count")
+  lockedUntil      DateTime?  @map("locked_until") @db.Timestamptz(6)
+  createdAt        DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  roleAssignments   UserRole[]    @relation("UserRoleTarget")
+  assignedRoles     UserRole[]    @relation("UserRoleAssigner")
+  sessions          UserSession[]
+  createdElections  Election[]
+  requestedApproval Approval[]    @relation("ApprovalRequester")
+  decidedApproval   Approval[]    @relation("ApprovalDecider")
+
+  @@index([status], map: "idx_users_status")
+  @@map("users")
+  @@schema("core")
+}
+
+model Role {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String     @unique @db.VarChar(32)
+  name        String     @db.VarChar(100)
+  description String?
+  assignments UserRole[]
+
+  @@map("roles")
+  @@schema("core")
+}
+
+model UserRole {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  roleId         String    @map("role_id") @db.Uuid
+  electionId     String?   @map("election_id") @db.Uuid
+  basisReference String?   @map("basis_reference") @db.VarChar(255)
+  assignedBy     String    @map("assigned_by") @db.Uuid
+  assignedAt     DateTime  @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  user     User      @relation("UserRoleTarget", fields: [userId], references: [id])
+  role     Role      @relation(fields: [roleId], references: [id])
+  election Election? @relation(fields: [electionId], references: [id])
+  assigner User      @relation("UserRoleAssigner", fields: [assignedBy], references: [id])
+
+  @@unique([userId, roleId, electionId], map: "uq_user_role_scope")
+  @@index([electionId, userId], map: "idx_user_roles_election_user")
+  @@map("user_roles")
+  @@schema("core")
+}
+
+model UserSession {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash") @db.Char(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, expiresAt], map: "idx_sessions_user_active")
+  @@map("user_sessions")
+  @@schema("core")
+}
+
+model Election {
+  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code               String        @unique @db.VarChar(64)
+  title              String        @db.VarChar(255)
+  electionType       String        @map("election_type") @db.VarChar(64)
+  state              ElectionState @default(DRAFT)
+  openAt             DateTime      @map("open_at") @db.Timestamptz(6)
+  closeAt            DateTime      @map("close_at") @db.Timestamptz(6)
+  publicKey          String?       @map("public_key")
+  blindSignPublicKey String?       @map("blind_sign_public_key")
+  configHash         String?       @map("config_hash") @db.Char(64)
+  disclosureLevel    String        @default("M1") @map("disclosure_level") @db.VarChar(8)
+  minGroupSizeK      Int           @default(5) @map("min_group_size_k")
+  version            Int           @default(1)
+  createdBy          String        @map("created_by") @db.Uuid
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  creator   User             @relation(fields: [createdBy], references: [id])
+  roles     UserRole[]
+  contests  Contest[]
+  approvals Approval[]
+  results   ElectionResult[]
+
+  @@index([state, openAt, closeAt], map: "idx_elections_state_window")
+  @@map("elections")
+  @@schema("core")
+}
+
+model Contest {
+  id            String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionId    String @map("election_id") @db.Uuid
+  title         String @db.VarChar(255)
+  seats         Int    @default(1)
+  minSelections Int    @default(0) @map("min_selections")
+  maxSelections Int    @default(1) @map("max_selections")
+  ruleParams    Json   @default("{}") @map("rule_params") @db.JsonB
+  displayOrder  Int    @default(0) @map("display_order")
+
+  election         Election          @relation(fields: [electionId], references: [id])
+  candidates       Candidate[]
+  candidateResults CandidateResult[]
+
+  @@unique([electionId, displayOrder], map: "uq_contest_election_order")
+  @@index([electionId], map: "idx_contests_election")
+  @@map("contests")
+  @@schema("core")
+}
+
+model Candidate {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  contestId    String  @map("contest_id") @db.Uuid
+  studentId    String? @map("student_id") @db.Uuid // Soft ref -> registry.students
+  fullName     String  @map("full_name") @db.VarChar(255)
+  unitName     String? @map("unit_name") @db.VarChar(128)
+  bioSummary   String? @map("bio_summary")
+  displayOrder Int     @default(0) @map("display_order")
+  isActive     Boolean @default(true) @map("is_active")
+
+  contest Contest           @relation(fields: [contestId], references: [id])
+  results CandidateResult[]
+
+  @@unique([contestId, studentId], map: "uq_candidate_contest_student")
+  @@index([contestId, isActive], map: "idx_candidates_contest")
+  @@map("candidates")
+  @@schema("core")
+}
+
+model Approval {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionId   String         @map("election_id") @db.Uuid
+  approvalType ApprovalType   @map("approval_type")
+  status       ApprovalStatus @default(PENDING)
+  requestedBy  String         @map("requested_by") @db.Uuid
+  decidedBy    String?        @map("decided_by") @db.Uuid
+  payloadHash  String         @map("payload_hash") @db.Char(64)
+  reason       String?
+  requestedAt  DateTime       @default(now()) @map("requested_at") @db.Timestamptz(6)
+  decidedAt    DateTime?      @map("decided_at") @db.Timestamptz(6)
+
+  election  Election @relation(fields: [electionId], references: [id])
+  requester User     @relation("ApprovalRequester", fields: [requestedBy], references: [id])
+  decider   User?    @relation("ApprovalDecider", fields: [decidedBy], references: [id])
+
+  @@index([electionId, approvalType, status], map: "idx_approvals_election_type_status")
+  @@map("approvals")
+  @@schema("core")
+}
+
+model ElectionResult {
+  id                     String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionId             String       @map("election_id") @db.Uuid
+  tallyRunId             String       @map("tally_run_id") @db.Uuid
+  totalCredentialsIssued Int          @map("total_credentials_issued")
+  totalBallotsCast       Int          @map("total_ballots_cast")
+  merkleRoot             String       @map("merkle_root") @db.Char(64)
+  resultHash             String       @map("result_hash") @db.Char(64)
+  tallyWorkerImageHash   String       @map("tally_worker_image_hash") @db.Char(64)
+  status                 ResultStatus @default(PRELIMINARY)
+  computedAt             DateTime     @default(now()) @map("computed_at") @db.Timestamptz(6)
+  publishedAt            DateTime?    @map("published_at") @db.Timestamptz(6)
+
+  election         Election          @relation(fields: [electionId], references: [id])
+  candidateResults CandidateResult[]
+
+  @@unique([electionId, tallyRunId], map: "uq_result_tally_run")
+  @@index([electionId, status], map: "idx_results_election_status")
+  @@map("election_results")
+  @@schema("core")
+}
+
+model CandidateResult {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionResultId String        @map("election_result_id") @db.Uuid
+  contestId        String        @map("contest_id") @db.Uuid
+  candidateId      String?       @map("candidate_id") @db.Uuid
+  selectionKind    SelectionKind @map("selection_kind")
+  voteCount        Int           @map("vote_count")
+  outcome          String        @db.VarChar(32)
+
+  electionResult ElectionResult @relation(fields: [electionResultId], references: [id])
+  contest        Contest        @relation(fields: [contestId], references: [id])
+  candidate      Candidate?     @relation(fields: [candidateId], references: [id])
+
+  @@unique([electionResultId, contestId, candidateId, selectionKind], map: "uq_cand_result")
+  @@index([electionResultId, contestId], map: "idx_cand_results_result_contest")
+  @@map("candidate_results")
+  @@schema("core")
+}
+
+// ==================== SCHEMA: registry ====================
+
+model Faculty {
+  id      String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code    String  @unique @db.VarChar(32)
+  name    String  @db.VarChar(255)
+  classes Class[]
+
+  @@map("faculties")
+  @@schema("registry")
+}
+
+model Class {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  facultyId String    @map("faculty_id") @db.Uuid
+  code      String    @unique @db.VarChar(32)
+  name      String    @db.VarChar(255)
+  cohort    String?   @db.VarChar(16)
+  faculty   Faculty   @relation(fields: [facultyId], references: [id])
+  students  Student[]
+
+  @@index([facultyId], map: "idx_classes_faculty")
+  @@map("classes")
+  @@schema("registry")
+}
+
+model Student {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String? @unique @map("user_id") @db.Uuid // Soft ref -> core.users
+  studentCode String  @unique @map("student_code") @db.VarChar(32)
+  fullName    String  @map("full_name") @db.VarChar(255)
+  classId     String  @map("class_id") @db.Uuid
+  status      String  @default("ACTIVE") @db.VarChar(32)
+
+  studentClass   Class           @relation(fields: [classId], references: [id])
+  eligibleVoters EligibleVoter[]
+
+  @@index([classId], map: "idx_students_class")
+  @@map("students")
+  @@schema("registry")
+}
+
+model EligibleVoter {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionId   String   @map("election_id") @db.Uuid // Soft ref -> core.elections
+  studentId    String   @map("student_id") @db.Uuid
+  unitSnapshot String   @map("unit_snapshot") @db.VarChar(128)
+  isEligible   Boolean  @default(true) @map("is_eligible")
+  addedAt      DateTime @default(now()) @map("added_at") @db.Timestamptz(6)
+
+  student       Student             @relation(fields: [studentId], references: [id])
+  participation VoterParticipation?
+
+  @@unique([electionId, studentId], map: "uq_eligible_election_student")
+  @@index([electionId, unitSnapshot], map: "idx_eligible_election_unit")
+  @@map("eligible_voters")
+  @@schema("registry")
+}
+
+model VoterParticipation {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionId      String   @map("election_id") @db.Uuid
+  eligibleVoterId String   @unique(map: "uq_participation_eligible_voter") @map("eligible_voter_id") @db.Uuid
+  issuedBucket    DateTime @map("issued_bucket") @db.Timestamptz(6)
+  requestHash     String?  @map("request_hash") @db.Char(64)
+
+  eligibleVoter EligibleVoter @relation(fields: [eligibleVoterId], references: [id])
+
+  @@index([electionId, issuedBucket], map: "idx_participation_election_bucket")
+  @@map("voter_participation")
+  @@schema("registry")
+}
+
+// ==================== SCHEMA: ballotbox ====================
+// CACH LY HOAN TOAN: Khong co FK sang core hay registry
+
+model Ballot {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  electionId     String   @map("election_id") @db.Uuid
+  ciphertext     Bytes
+  ciphertextHash String   @unique @map("ciphertext_hash") @db.Char(64)
+  receivedBucket DateTime @map("received_bucket") @db.Timestamptz(6)
+
+  selections BallotSelection[]
+
+  @@index([electionId], map: "idx_ballots_election")
+  @@map("ballots")
+  @@schema("ballotbox")
+}
+
+model SpentToken {
+  tokenHash   String   @id @map("token_hash") @db.Char(64)
+  electionId  String   @map("election_id") @db.Uuid
+  spentBucket DateTime @map("spent_bucket") @db.Timestamptz(6)
+
+  @@index([electionId], map: "idx_spent_tokens_election")
+  @@map("spent_tokens")
+  @@schema("ballotbox")
+}
+
+model BallotSelection {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ballotId      String        @map("ballot_id") @db.Uuid
+  contestId     String        @map("contest_id") @db.Uuid
+  candidateId   String?       @map("candidate_id") @db.Uuid
+  selectionKind SelectionKind @map("selection_kind")
+
+  ballot Ballot @relation(fields: [ballotId], references: [id])
+
+  @@unique([ballotId, contestId, candidateId], map: "uq_selection_ballot_contest_cand")
+  @@index([contestId, candidateId], map: "idx_selections_contest_cand")
+  @@map("ballot_selections")
+  @@schema("ballotbox")
+}
+
+// ==================== SCHEMA: audit ====================
+
+model AuditLog {
+  seq         BigInt   @id @default(autoincrement())
+  electionId  String?  @map("election_id") @db.Uuid
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  eventType   String   @map("event_type") @db.VarChar(64)
+  targetType  String?  @map("target_type") @db.VarChar(64)
+  targetId    String?  @map("target_id") @db.VarChar(64)
+  payload     Json     @default("{}") @db.JsonB
+  prevHash    String   @map("prev_hash") @db.Char(64)
+  recordHash  String   @unique @map("record_hash") @db.Char(64)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([electionId, seq(sort: Desc)], map: "idx_audit_election_seq")
+  @@index([eventType, createdAt], map: "idx_audit_event_time")
+  @@map("audit_logs")
+  @@schema("audit")
+}
