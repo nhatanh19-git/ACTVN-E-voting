@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-navy-900: #0b1f3a;
+  --color-navy-700: #163a6b;
+  --color-navy-100: #e8eef5;
+  --color-gold-500: #c89b3c;
+  --color-gold-100: #fbf5e6;
+}
